@@ -28,6 +28,13 @@ RpcAsyncClient::RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
                                  const std::string& serviceName)
     : registry_(registry), serviceName_(serviceName),
       host_(), port_(0), loop_(nullptr), connected_(false), nextReqId_(1) {
+    // P1: 订阅节点变更。回调捕获 this，析构时先反注册再置 destroyed_，防 UAF。
+    if (registry_ && !serviceName_.empty()) {
+        registry_->setServiceChangeCallback(
+            [this](const std::string& svc, const std::vector<RegistryNode>& nodes) {
+                if (!destroyed_.load()) onServiceChanged(svc, nodes);
+            });
+    }
 }
 
 RpcAsyncClient::RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient)
@@ -58,6 +65,8 @@ RpcAsyncClient::RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient)
 RpcAsyncClient::~RpcAsyncClient() {
     // Issue #4 fix: 先设析构标志，防止外部 loop 的 pending 定时器回调 UAF
     destroyed_ = true;
+    // P1: 反注册服务变更回调，防止 registry（可能比 client 活得久）后续触发 UAF
+    if (registry_) registry_->setServiceChangeCallback({});
     stopHeartbeat();
     auto claimed = ownsClient_ ? tcpClient_ : nullptr;  // disconnect() 会 reset，先留一份
     disconnect();
@@ -134,6 +143,60 @@ bool RpcAsyncClient::connect() {
     return connectDirect();
 }
 
+bool RpcAsyncClient::connectNode(const RegistryNode& node, Endpoint& ep) {
+    ep.host = node.host;
+    ep.port = node.port;
+    ep.loopThread = std::make_unique<EventLoopThread>();
+    EventLoop* epLoop = ep.loopThread->startLoop();
+
+    struct sockaddr_in serverAddr;
+    memset(&serverAddr, 0, sizeof(serverAddr));
+    serverAddr.sin_family = AF_INET;
+    serverAddr.sin_port = htons(ep.port);
+    if (inet_pton(AF_INET, ep.host.c_str(), &serverAddr.sin_addr) <= 0) {
+        std::cerr << "RpcAsyncClient: invalid IP " << ep.host << std::endl;
+        ep.loopThread->stop();
+        return false;
+    }
+
+    ep.tcpClient = std::make_shared<TcpClient>(epLoop, serverAddr);
+    ep.tcpClient->setRetryOnDisconnect(true);
+
+    auto promisePtr = std::make_shared<std::promise<bool>>();
+    auto promiseSetPtr = std::make_shared<std::atomic<bool>>(false);
+    auto future = promisePtr->get_future();
+
+    ep.tcpClient->setConnectionCallback(
+        [promisePtr, promiseSetPtr](const TcpConnectionPtr& conn) {
+            bool expected = false;
+            if (promiseSetPtr->compare_exchange_strong(expected, true)) {
+                promisePtr->set_value(conn->connected());
+            }
+        });
+
+    ep.tcpClient->connect();
+
+    auto status = future.wait_for(std::chrono::milliseconds(3000));
+    if (status != std::future_status::timeout && future.get()) {
+        auto msgCb = std::bind(&RpcAsyncClient::onMessage, this,
+                               std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+        ep.tcpClient->setMessageCallback(msgCb);
+        auto conn = ep.tcpClient->connection();
+        if (conn) conn->setMessageCallback(msgCb);
+        ep.tcpClient->setConnectionCallback(
+            [this](const TcpConnectionPtr& c) { connected_ = c->connected(); });
+        #ifndef RPC_SILENT
+        std::cout << "RpcAsyncClient: connected to " << node.host << ":" << node.port << std::endl;
+        #endif
+        return true;
+    }
+
+    ep.tcpClient->stop();
+    ep.loopThread->stop();
+    std::cerr << "RpcAsyncClient: failed to connect to " << node.host << ":" << node.port << std::endl;
+    return false;
+}
+
 bool RpcAsyncClient::connectViaRegistry() {
     auto nodes = registry_->discover(serviceName_);
     if (nodes.empty()) {
@@ -141,76 +204,22 @@ bool RpcAsyncClient::connectViaRegistry() {
         return false;
     }
 
-    // 连接所有节点（轮询负载均衡需要全部节点可用）
     int connected = 0;
+    std::vector<Endpoint> fresh;
     for (const auto& node : nodes) {
-        #ifndef RPC_SILENT
-        std::cout << "RpcAsyncClient: connecting to " << serviceName_
-                  << " " << node.host << ":" << node.port << std::endl;
-        #endif
-
         Endpoint ep;
-        ep.host = node.host;
-        ep.port = node.port;
-        ep.loopThread = std::make_unique<EventLoopThread>();
-        EventLoop* epLoop = ep.loopThread->startLoop();
-
-        struct sockaddr_in serverAddr;
-        memset(&serverAddr, 0, sizeof(serverAddr));
-        serverAddr.sin_family = AF_INET;
-        serverAddr.sin_port = htons(ep.port);
-        if (inet_pton(AF_INET, ep.host.c_str(), &serverAddr.sin_addr) <= 0) {
-            std::cerr << "RpcAsyncClient: invalid IP " << ep.host << std::endl;
-            ep.loopThread->stop();
-            continue;
-        }
-
-        ep.tcpClient = std::make_shared<TcpClient>(epLoop, serverAddr);
-        ep.tcpClient->setRetryOnDisconnect(true);
-
-        // 等待连接
-        auto promisePtr = std::make_shared<std::promise<bool>>();
-        auto promiseSetPtr = std::make_shared<std::atomic<bool>>(false);
-        auto future = promisePtr->get_future();
-
-        ep.tcpClient->setConnectionCallback(
-            [promisePtr, promiseSetPtr](const TcpConnectionPtr& conn) {
-                bool expected = false;
-                if (promiseSetPtr->compare_exchange_strong(expected, true)) {
-                    promisePtr->set_value(conn->connected());
-                }
-            });
-
-        ep.tcpClient->connect();
-
-        auto status = future.wait_for(std::chrono::milliseconds(3000));
-        if (status != std::future_status::timeout && future.get()) {
-            // 连接成功，设置消息回调
-            auto msgCb = std::bind(&RpcAsyncClient::onMessage, this,
-                                   std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-            ep.tcpClient->setMessageCallback(msgCb);
-            // 也设置到已有连接上
-            auto conn = ep.tcpClient->connection();
-            if (conn) {
-                conn->setMessageCallback(msgCb);
-            }
-            // 连接回调：更新全局连接状态
-            ep.tcpClient->setConnectionCallback(
-                [this](const TcpConnectionPtr& c) { connected_ = c->connected(); });
-
-            endpoints_.push_back(std::move(ep));
+        if (connectNode(node, ep)) {
+            fresh.push_back(std::move(ep));
             ++connected;
-            if (lbPolicy_ == LBPolicy::CONSISTENT_HASH && consistentHash_) {
-                consistentHash_->addNode(node.host + ":" + std::to_string(node.port));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(endpointsMutex_);
+        endpoints_ = std::move(fresh);
+        if (lbPolicy_ == LBPolicy::CONSISTENT_HASH && consistentHash_) {
+            for (auto& ep : endpoints_) {
+                consistentHash_->addNode(ep.host + ":" + std::to_string(ep.port));
             }
-            #ifndef RPC_SILENT
-            std::cout << "RpcAsyncClient: connected to " << node.host << ":" << node.port << std::endl;
-            #endif
-        } else {
-            // 超时或失败，跳过此节点
-            ep.tcpClient->stop();
-            ep.loopThread->stop();
-            std::cerr << "RpcAsyncClient: failed to connect to " << node.host << ":" << node.port << std::endl;
         }
     }
 
@@ -223,6 +232,73 @@ bool RpcAsyncClient::connectViaRegistry() {
     #ifndef RPC_SILENT
     std::cout << "RpcAsyncClient: " << connected << "/" << nodes.size()
               << " nodes connected for " << serviceName_ << std::endl;
+    #endif
+    return true;
+}
+
+// ============================================================================
+// P1: 服务发现节点变更订阅
+// ============================================================================
+
+void RpcAsyncClient::onServiceChanged(const std::string& serviceName,
+                                      const std::vector<RegistryNode>& nodes) {
+    if (destroyed_.load() || !connected_.load()) return;
+    if (serviceName != serviceName_) return;
+    #ifndef RPC_SILENT
+    std::cout << "RpcAsyncClient: service changed, " << nodes.size()
+              << " nodes for " << serviceName << std::endl;
+    #endif
+    rebuildEndpoints(nodes);
+}
+
+bool RpcAsyncClient::rebuildEndpoints(const std::vector<RegistryNode>& nodes) {
+    // 三段式，避免死锁：
+    //   ① 锁外建新连接（connectNode 内部等待 3s，持锁会阻塞 sendRequest）
+    //   ② 短暂持锁交换 endpoints_
+    //   ③ 锁外销毁旧连接（stop() 会 join IO 线程，持锁时若 IO 线程回调里
+    //      再调 asyncCall 拿同一把锁 → 死锁）
+    std::vector<Endpoint> fresh;
+    fresh.reserve(nodes.size());
+    int connected = 0;
+    for (const auto& node : nodes) {
+        Endpoint ep;
+        if (connectNode(node, ep)) {
+            fresh.push_back(std::move(ep));
+            ++connected;
+        }
+    }
+    if (connected == 0 && !nodes.empty()) {
+        std::cerr << "RpcAsyncClient: rebuild failed, all nodes unreachable" << std::endl;
+        return false;
+    }
+
+    std::vector<Endpoint> stale;
+    {
+        std::lock_guard<std::mutex> lock(endpointsMutex_);
+        stale.swap(endpoints_);
+        endpoints_.swap(fresh);
+
+        consistentHash_.reset();
+        if (lbPolicy_ == LBPolicy::CONSISTENT_HASH) {
+            consistentHash_ = std::make_unique<ConsistentHash>(150);
+            for (auto& ep : endpoints_) {
+                consistentHash_->addNode(ep.host + ":" + std::to_string(ep.port));
+            }
+        }
+        connected_ = !endpoints_.empty();
+    }
+
+    // 锁外销毁旧连接：先清回调、停 TcpClient，再停 loopThread（join 在此发生）
+    for (auto& ep : stale) {
+        if (ep.tcpClient) {
+            ep.tcpClient->setConnectionCallback({});
+            ep.tcpClient->setMessageCallback({});
+            ep.tcpClient->stop();
+        }
+        if (ep.loopThread) ep.loopThread->stop();
+    }
+    #ifndef RPC_SILENT
+    std::cout << "RpcAsyncClient: rebuilt endpoints with " << endpoints_.size() << " nodes" << std::endl;
     #endif
     return true;
 }
@@ -329,10 +405,13 @@ bool RpcAsyncClient::connectDirect() {
 void RpcAsyncClient::disconnect() {
     disconnecting_ = true;
 
-    // 清理多节点：先 reset TcpClient（loop 存活时 ~TcpClient 才安全）
-    // 再 stop EventLoopThread
-    std::vector<std::unique_ptr<EventLoopThread>> savedLoops;
-    for (auto& ep : endpoints_) {
+    // 清理多节点：锁内移出 endpoints_，锁外销毁（stop 会 join IO 线程）
+    std::vector<Endpoint> stale;
+    {
+        std::lock_guard<std::mutex> lock(endpointsMutex_);
+        stale.swap(endpoints_);
+    }
+    for (auto& ep : stale) {
         if (lbPolicy_ == LBPolicy::CONSISTENT_HASH && consistentHash_) {
             consistentHash_->removeNode(ep.host + ":" + std::to_string(ep.port));
         }
@@ -342,11 +421,7 @@ void RpcAsyncClient::disconnect() {
             ep.tcpClient->stop();
             ep.tcpClient.reset();
         }
-        savedLoops.push_back(std::move(ep.loopThread));
-    }
-    endpoints_.clear();
-    for (auto& lt : savedLoops) {
-        if (lt) lt->stop();
+        if (ep.loopThread) ep.loopThread->stop();
     }
 
     // 清理单节点 — 先清除回调防止 pool 模式下 TcpConnection 回调 UAF
@@ -431,11 +506,13 @@ RpcResponse RpcAsyncClient::doCall(
         pendingPromises_[reqId] = std::move(promise);
     }
 
-    // 注册超时定时器
+    // 注册超时定时器（加锁取 tcpClient 副本，避免与重建竞争）
     EventLoop* timeoutLoop = loop_;
-    if (!endpoints_.empty() && !endpoints_[0].tcpClient) {
-    } else if (!endpoints_.empty()) {
-        timeoutLoop = endpoints_[0].tcpClient->getLoop();
+    {
+        std::lock_guard<std::mutex> lock(endpointsMutex_);
+        if (!endpoints_.empty() && endpoints_[0].tcpClient) {
+            timeoutLoop = endpoints_[0].tcpClient->getLoop();
+        }
     }
     // P0 竞态修复：保存 timerId，响应先到时可取消迟到定时器
     registerTimeoutTimer(reqId, timeout_ms, timeoutLoop);
@@ -484,8 +561,11 @@ void RpcAsyncClient::asyncCall(
     }
 
     EventLoop* timeoutLoop = loop_;
-    if (!endpoints_.empty() && endpoints_[0].tcpClient) {
-        timeoutLoop = endpoints_[0].tcpClient->getLoop();
+    {
+        std::lock_guard<std::mutex> lock(endpointsMutex_);
+        if (!endpoints_.empty() && endpoints_[0].tcpClient) {
+            timeoutLoop = endpoints_[0].tcpClient->getLoop();
+        }
     }
     // P0 竞态修复：callback 路径同样保存 timerId
     registerTimeoutTimer(reqId, timeout_ms, timeoutLoop);
@@ -512,6 +592,7 @@ void RpcAsyncClient::setLBPolicy(LBPolicy p, int virtualNodes) {
     lbPolicy_ = p;
     if (p == LBPolicy::CONSISTENT_HASH) {
         consistentHash_ = std::make_unique<ConsistentHash>(virtualNodes);
+        std::lock_guard<std::mutex> lock(endpointsMutex_);
         for (auto& ep : endpoints_) {
             consistentHash_->addNode(ep.host + ":" + std::to_string(ep.port));
         }
@@ -521,6 +602,7 @@ void RpcAsyncClient::setLBPolicy(LBPolicy p, int virtualNodes) {
 }
 
 std::shared_ptr<TcpClient> RpcAsyncClient::getTcpClient(const std::string& hashKey) {
+    std::lock_guard<std::mutex> lock(endpointsMutex_);
     size_t sz = endpoints_.size();
     if (sz == 0) return tcpClient_;
 
@@ -716,6 +798,7 @@ void RpcAsyncClient::onWriteComplete(const TcpConnectionPtr& conn) {
 // ============================================================================
 
 bool RpcAsyncClient::connected() const {
+    std::lock_guard<std::mutex> lock(endpointsMutex_);
     if (!endpoints_.empty()) {
         // 多节点模式：任一节点连接即视为就绪
         for (auto& ep : endpoints_) {
@@ -728,10 +811,13 @@ bool RpcAsyncClient::connected() const {
 }
 
 void RpcAsyncClient::startHeartbeat(double intervalSeconds) {
-    // 确定心跳注册的目标 EventLoop
+    // 确定心跳注册的目标 EventLoop（加锁取指针）
     EventLoop* hbLoop = loop_;
-    if (!endpoints_.empty() && endpoints_[0].tcpClient) {
-        hbLoop = endpoints_[0].tcpClient->getLoop();
+    {
+        std::lock_guard<std::mutex> lock(endpointsMutex_);
+        if (!endpoints_.empty() && endpoints_[0].tcpClient) {
+            hbLoop = endpoints_[0].tcpClient->getLoop();
+        }
     }
     if (hbLoop && !heartbeatRunning_.exchange(true)) {
         heartbeatLoop_ = hbLoop;  // track which loop the timer is on

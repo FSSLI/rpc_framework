@@ -84,6 +84,11 @@ private:
     void handleResponse(const DecodedPacket& packet);
     void handleTimeout(uint64_t req_id);  // FIX: 超时处理
 
+    // P1: 服务发现节点变更订阅
+    void onServiceChanged(const std::string& serviceName,
+                          const std::vector<RegistryNode>& nodes);
+    bool rebuildEndpoints(const std::vector<RegistryNode>& nodes);  // 重建 endpoints（三段式）
+
     // 超时定时器管理：保存 timerId 以便在响应先到时取消，
     // 防止迟到的定时器给熔断器误记失败（P0 竞态修复）
     void registerTimeoutTimer(uint64_t reqId, int timeout_ms, EventLoop* loop);
@@ -107,7 +112,9 @@ private:
         std::shared_ptr<TcpClient> tcpClient;
         std::unique_ptr<EventLoopThread> loopThread;
     };
+    bool connectNode(const RegistryNode& node, Endpoint& out);  // 连接单个节点，供首连与重建复用
     std::vector<Endpoint> endpoints_;
+    mutable std::mutex endpointsMutex_;  // P1: 保护 endpoints_ 读写（订阅回调跨线程重建）
     std::atomic<size_t> rrIndex_{0};  // RR 索引
     LBPolicy lbPolicy_ = LBPolicy::RR;
     std::unique_ptr<ConsistentHash> consistentHash_;  // unique_ptr（含 mutex 不可拷贝）

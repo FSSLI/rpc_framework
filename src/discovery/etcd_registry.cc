@@ -111,6 +111,10 @@ bool EtcdRegistry::deregisterService(const std::string& serviceName,
 }
 
 std::vector<RegistryNode> EtcdRegistry::discover(const std::string& serviceName) {
+    // P1: 客户端只 discover 不 register，watch 原本只在 registerService 里启动，
+    // 导致纯消费方永远收不到变更。首次 discover 时按需启动 watch。
+    startWatchLoop(serviceName);
+
     std::string prefix = servicePrefix(serviceName);
     auto resp = client_->ls(prefix).get();
     std::vector<RegistryNode> nodes;
