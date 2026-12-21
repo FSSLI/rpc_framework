@@ -184,6 +184,8 @@ target_link_libraries(bench_pipeline network)
 if(WITH_ETCD)
     add_executable(test_etcd_registry tests/test_etcd_registry.cc)
     target_link_libraries(test_etcd_registry network)
+    add_executable(test_etcd_cross_instance tests/test_etcd_cross_instance.cc)
+    target_link_libraries(test_etcd_cross_instance network)
 endif()
 
 # Redis 测试（需 WITH_REDIS=ON + Docker 运行 Redis）
