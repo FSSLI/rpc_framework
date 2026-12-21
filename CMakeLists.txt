@@ -143,6 +143,9 @@ target_link_libraries(test_load_balance network)
 add_executable(test_circuit_breaker tests/test_circuit_breaker.cc)
 target_link_libraries(test_circuit_breaker network)
 
+add_executable(test_timeout_timer tests/test_timeout_timer.cc)
+target_link_libraries(test_timeout_timer network)
+
 add_executable(test_token_bucket tests/test_token_bucket.cc)
 target_link_libraries(test_token_bucket network)
 

@@ -84,6 +84,11 @@ private:
     void handleResponse(const DecodedPacket& packet);
     void handleTimeout(uint64_t req_id);  // FIX: 超时处理
 
+    // 超时定时器管理：保存 timerId 以便在响应先到时取消，
+    // 防止迟到的定时器给熔断器误记失败（P0 竞态修复）
+    void registerTimeoutTimer(uint64_t reqId, int timeout_ms, EventLoop* loop);
+    void cancelTimeoutTimer(uint64_t reqId);
+
     void setupCallbacks();  // 提取公共回调设置（直接模式 + 池模式共用）
     bool resolveEndpoint();
     bool connectDirect();
@@ -125,6 +130,13 @@ private:
     std::mutex pendingMutex_;
     std::unordered_map<uint64_t, ResponsePromise> pendingPromises_;
     std::unordered_map<uint64_t, ResponseCallback> pendingCallbacks_;
+
+    // reqId -> 定时器所在的 loop 与 timerId；响应/超时先到的一方负责撤销
+    struct TimerHandle {
+        EventLoop* loop = nullptr;
+        uint64_t id = 0;
+    };
+    std::unordered_map<uint64_t, TimerHandle> pendingTimers_;
 
     std::atomic<bool> heartbeatRunning_{false};
     uint64_t heartbeatTimerId_ = 0;

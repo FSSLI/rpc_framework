@@ -437,11 +437,8 @@ RpcResponse RpcAsyncClient::doCall(
     } else if (!endpoints_.empty()) {
         timeoutLoop = endpoints_[0].tcpClient->getLoop();
     }
-    if (timeout_ms > 0 && timeoutLoop) {
-        timeoutLoop->runAfter(timeout_ms / 1000.0, [this, reqId]() {
-            handleTimeout(reqId);
-        });
-    }
+    // P0 竞态修复：保存 timerId，响应先到时可取消迟到定时器
+    registerTimeoutTimer(reqId, timeout_ms, timeoutLoop);
 
     std::string packet = Codec::encodeRequest(request, reqId, service_name, method_name);
     if (packet.empty()) {
@@ -490,11 +487,8 @@ void RpcAsyncClient::asyncCall(
     if (!endpoints_.empty() && endpoints_[0].tcpClient) {
         timeoutLoop = endpoints_[0].tcpClient->getLoop();
     }
-    if (timeout_ms > 0 && timeoutLoop) {
-        timeoutLoop->runAfter(timeout_ms / 1000.0, [this, reqId]() {
-            handleTimeout(reqId);
-        });
-    }
+    // P0 竞态修复：callback 路径同样保存 timerId
+    registerTimeoutTimer(reqId, timeout_ms, timeoutLoop);
 
     std::string packet = Codec::encodeRequest(tracedReq, reqId, service_name, method_name);
     if (packet.empty()) {
@@ -559,6 +553,44 @@ void RpcAsyncClient::sendRequest(uint64_t req_id, const std::string& packet, con
 }
 
 // ============================================================================
+// 超时定时器管理（P0 竞态修复）
+// ============================================================================
+
+void RpcAsyncClient::registerTimeoutTimer(uint64_t reqId, int timeout_ms, EventLoop* loop) {
+    if (timeout_ms <= 0 || !loop) return;
+
+    uint64_t timerId = loop->runAfter(timeout_ms / 1000.0, [this, reqId]() {
+        handleTimeout(reqId);
+    });
+
+    bool alreadyFired = false;
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        pendingTimers_[reqId] = TimerHandle{loop, timerId};
+        // 极短超时下定时器可能在注册期间就触发并清掉 pending，
+        // 此时不能再留一个指向已触发定时器的句柄
+        if (pendingPromises_.find(reqId) == pendingPromises_.end() &&
+            pendingCallbacks_.find(reqId) == pendingCallbacks_.end()) {
+            pendingTimers_.erase(reqId);
+            alreadyFired = true;
+        }
+    }
+    if (alreadyFired) loop->cancelTimer(timerId);
+}
+
+void RpcAsyncClient::cancelTimeoutTimer(uint64_t reqId) {
+    TimerHandle handle{nullptr, 0};
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        auto it = pendingTimers_.find(reqId);
+        if (it == pendingTimers_.end()) return;
+        handle = it->second;
+        pendingTimers_.erase(it);
+    }
+    if (handle.loop && handle.id) handle.loop->cancelTimer(handle.id);
+}
+
+// ============================================================================
 // 超时处理
 // ============================================================================
 
@@ -566,14 +598,29 @@ void RpcAsyncClient::handleTimeout(uint64_t req_id) {
     // Issue #4 fix: 对象已析构则直接返回，防止访问已销毁成员
     if (destroyed_.load()) return;
 
-    // 超时 = 失败，通知熔断器
-    if (circuitBreaker_) {
-        circuitBreaker_->recordFailure();
-    }
+    TimerHandle handle{nullptr, 0};
 
     std::lock_guard<std::mutex> lock(pendingMutex_);
 
+    // 一次性定时器已触发，撤销句柄映射（若由 sendRequest 失败直接调用，则取消定时器）
+    auto timerIt = pendingTimers_.find(req_id);
+    if (timerIt != pendingTimers_.end()) {
+        handle = timerIt->second;
+        pendingTimers_.erase(timerIt);
+    }
+    if (handle.loop && handle.id) handle.loop->cancelTimer(handle.id);
+
+    // 关键修复：只有 pending 仍在才算真实超时。
+    // 响应先到时 pending 已被 erase，迟到的定时器不得再污染熔断器。
+    // cancelTimer 取的是 EventLoop 的 timerMutex_，与 pendingMutex_ 无反向锁序。
     auto promiseIt = pendingPromises_.find(req_id);
+    auto callbackIt = pendingCallbacks_.find(req_id);
+    const bool realTimeout = (promiseIt != pendingPromises_.end()) ||
+                             (callbackIt != pendingCallbacks_.end());
+    if (realTimeout && circuitBreaker_) {
+        circuitBreaker_->recordFailure();
+    }
+
     if (promiseIt != pendingPromises_.end()) {
         RpcResponse errorResp;
         errorResp.set_success(false);
@@ -588,7 +635,6 @@ void RpcAsyncClient::handleTimeout(uint64_t req_id) {
         return;
     }
 
-    auto callbackIt = pendingCallbacks_.find(req_id);
     if (callbackIt != pendingCallbacks_.end()) {
         RpcResponse errorResp;
         errorResp.set_success(false);
@@ -622,8 +668,19 @@ void RpcAsyncClient::onMessage(const TcpConnectionPtr& conn, Buffer* buf, int64_
 void RpcAsyncClient::handleResponse(const DecodedPacket& packet) {
     uint64_t reqId = packet.req_id;
 
+    // 响应先到：撤销超时定时器，迟到的回调不再有机会执行
+    cancelTimeoutTimer(reqId);
+
+    std::lock_guard<std::mutex> lock(pendingMutex_);
+
+    auto promiseIt = pendingPromises_.find(reqId);
+    auto callbackIt = pendingCallbacks_.find(reqId);
+    const bool stillPending = (promiseIt != pendingPromises_.end()) ||
+                              (callbackIt != pendingCallbacks_.end());
+
     // Issue #7 fix: 熔断只计网络/系统级失败，业务 error 不触发
-    if (circuitBreaker_) {
+    // P0 配套：只有请求仍在 pending 才记结果，超时后迟到的响应不得记成功
+    if (stillPending && circuitBreaker_) {
         if (packet.network_status == Status::SUCCESS) {
             circuitBreaker_->recordSuccess();
         } else {
@@ -631,9 +688,6 @@ void RpcAsyncClient::handleResponse(const DecodedPacket& packet) {
         }
     }
 
-    std::lock_guard<std::mutex> lock(pendingMutex_);
-
-    auto promiseIt = pendingPromises_.find(reqId);
     if (promiseIt != pendingPromises_.end()) {
         auto promise = std::move(promiseIt->second);
         pendingPromises_.erase(promiseIt);
@@ -644,7 +698,6 @@ void RpcAsyncClient::handleResponse(const DecodedPacket& packet) {
         return;
     }
 
-    auto callbackIt = pendingCallbacks_.find(reqId);
     if (callbackIt != pendingCallbacks_.end()) {
         auto cb = std::move(callbackIt->second);
         pendingCallbacks_.erase(callbackIt);
