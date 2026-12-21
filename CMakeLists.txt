@@ -115,6 +115,9 @@ target_link_libraries(rpc_server network)
 add_executable(rpc_async_test examples/rpc/rpc_async_test.cc)
 target_link_libraries(rpc_async_test network)
 
+add_executable(rpc_discovery_demo examples/rpc/rpc_discovery_demo.cc)
+target_link_libraries(rpc_discovery_demo network)
+
 # 测试程序
 add_executable(test_consistent_hash tests/test_consistent_hash.cc)
 target_link_libraries(test_consistent_hash network)

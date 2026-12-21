@@ -42,8 +42,10 @@ private:
     std::string nodeKey(const std::string& serviceName, const std::string& nodeId) const;
     std::string servicePrefix(const std::string& serviceName) const;
     RegistryNode parseNode(const std::string& key, const std::string& value) const;
+    std::vector<RegistryNode> doDiscover(const std::string& serviceName);  // 纯查询，不触发 watch
     void startWatchLoop(const std::string& serviceName);
     void notifyChange(const std::string& serviceName);
+    void stopAllWatchers();  // 析构时取消所有 watch 并 join（避免 detach 线程 UAF）
 
     std::string endpoints_;
     int64_t leaseTTL_;
@@ -53,8 +55,9 @@ private:
     std::unique_ptr<etcd::Client> client_;
     mutable std::mutex mutex_;
 
-    // 每个服务的 watching 标志（避免重复启动 Watch 线程）
-    std::unordered_map<std::string, bool> watching_;
+    // 每个服务一个 Watcher：其内部 task_ 线程跑事件回调，Cancel() 可唤醒并 join。
+    // 保存对象本身即可控制生命周期，无需额外包一层线程。
+    std::unordered_map<std::string, std::unique_ptr<etcd::Watcher>> watches_;
     std::unique_ptr<std::thread> keepAliveThread_;
     std::atomic<bool> running_{true};
 
