@@ -1,0 +1,16 @@
+# 统一使用 LF 行尾，避免跨平台 scp 后出现 CRLF 假 modified
+* text=auto eol=lf
+
+# 二进制文件不转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.tar.gz binary
+*.o binary
+*.a binary
+*.so binary
+*.exe binary
