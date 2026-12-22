@@ -20,7 +20,6 @@ public:
     std::vector<RegistryNode> discover(const std::string& serviceName) override;
     bool heartbeat(const std::string& serviceName,
                    const std::string& nodeId) override;
-    void setServiceChangeCallback(const ServiceChangeCallback& cb) override;
 
     void cleanupExpiredNodes(int timeoutSeconds);
 
@@ -30,7 +29,6 @@ private:
 
     ServiceMap services_;
     mutable std::mutex mutex_;
-    ServiceChangeCallback changeCallback_;
 };
 
 } // namespace rpc

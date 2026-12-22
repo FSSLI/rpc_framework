@@ -33,7 +33,7 @@ bool MemoryRegistry::registerService(const RegistryNode& node) {
                   << " at " << node.host << ":" << node.port << std::endl;
 
         // 锁内只拷贝数据，不回调
-        if (changeCallback_) {
+        if (hasSubscribers(node.serviceName)) {
             shouldNotify = true;
             for (const auto& pair : nodeMap) {
                 nodes.push_back(pair.second);
@@ -43,7 +43,7 @@ bool MemoryRegistry::registerService(const RegistryNode& node) {
 
     // 锁外回调，避免死锁
     if (shouldNotify) {
-        changeCallback_(node.serviceName, nodes);
+        notify(node.serviceName, nodes);
     }
 
     return true;
@@ -70,7 +70,7 @@ bool MemoryRegistry::deregisterService(const std::string& serviceName,
         std::cout << "MemoryRegistry: deregister " << serviceName 
                   << " node " << nodeId << std::endl;
 
-        if (changeCallback_) {
+        if (hasSubscribers(serviceName)) {
             shouldNotify = true;
             for (const auto& pair : nodeMap) {
                 nodes.push_back(pair.second);
@@ -83,7 +83,7 @@ bool MemoryRegistry::deregisterService(const std::string& serviceName,
     }
 
     if (shouldNotify) {
-        changeCallback_(serviceName, nodes);
+        notify(serviceName, nodes);
     }
 
     return removed;
@@ -121,10 +121,6 @@ bool MemoryRegistry::heartbeat(const std::string& serviceName,
     return true;
 }
 
-void MemoryRegistry::setServiceChangeCallback(const ServiceChangeCallback& cb) {
-    changeCallback_ = cb;
-}
-
 void MemoryRegistry::cleanupExpiredNodes(int timeoutSeconds) {
     std::vector<std::pair<std::string, std::vector<RegistryNode>>> notifications;
 
@@ -149,12 +145,12 @@ void MemoryRegistry::cleanupExpiredNodes(int timeoutSeconds) {
 
             if (nodeMap.empty()) {
                 // Issue #8 fix: 服务所有节点下线，发送空列表通知
-                if (changeCallback_) {
+                if (hasSubscribers(serviceIt->first)) {
                     notifications.emplace_back(serviceIt->first, std::vector<RegistryNode>{});
                 }
                 serviceIt = services_.erase(serviceIt);
             } else {
-                if (changeCallback_) {
+                if (hasSubscribers(serviceIt->first)) {
                     std::vector<RegistryNode> nodes;
                     for (const auto& pair : nodeMap) {
                         nodes.push_back(pair.second);
@@ -168,7 +164,7 @@ void MemoryRegistry::cleanupExpiredNodes(int timeoutSeconds) {
 
     // 锁外批量回调
     for (auto& notification : notifications) {
-        changeCallback_(notification.first, notification.second);
+        notify(notification.first, notification.second);
     }
 }
 

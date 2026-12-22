@@ -30,9 +30,10 @@ RpcAsyncClient::RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
     : ioThreads_(std::max(1, ioThreads)),
       registry_(registry), serviceName_(serviceName),
       host_(), port_(0), loop_(nullptr), connected_(false), nextReqId_(1) {
-    // P1: 订阅节点变更。回调捕获 this，析构时先反注册再置 destroyed_，防 UAF。
+    // P1: 订阅节点变更。使用按服务名的独立订阅句柄，多个 client 共享同一 registry 时互不覆盖。
     if (registry_ && !serviceName_.empty()) {
-        registry_->setServiceChangeCallback(
+        subscriptionId_ = registry_->subscribe(
+            serviceName_,
             [this](const std::string& svc, const std::vector<RegistryNode>& nodes) {
                 if (!destroyed_.load()) onServiceChanged(svc, nodes);
             });
@@ -66,8 +67,11 @@ RpcAsyncClient::RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient)
 RpcAsyncClient::~RpcAsyncClient() {
     // Issue #4 fix: 先设析构标志，防止外部 loop 的 pending 定时器回调 UAF
     destroyed_ = true;
-    // P1: 反注册服务变更回调，防止 registry（可能比 client 活得久）后续触发 UAF
-    if (registry_) registry_->setServiceChangeCallback({});
+    // P0: 只反注册本 client 的订阅，并等待在途回调退出；不影响共享 registry 的其他 client
+    if (registry_ && subscriptionId_) {
+        registry_->unsubscribe(subscriptionId_);
+        subscriptionId_ = 0;
+    }
     stopHeartbeat();
     auto claimed = ownsClient_ ? tcpClient_ : nullptr;  // disconnect() 会 reset，先留一份
     disconnect();

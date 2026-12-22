@@ -142,10 +142,6 @@ bool EtcdRegistry::heartbeat(const std::string& serviceName,
     return true;
 }
 
-void EtcdRegistry::setServiceChangeCallback(const ServiceChangeCallback& cb) {
-    changeCallback_ = cb;
-}
-
 void EtcdRegistry::startWatchLoop(const std::string& serviceName) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (watches_.count(serviceName)) return;  // 已在监听
@@ -171,9 +167,9 @@ void EtcdRegistry::startWatchLoop(const std::string& serviceName) {
 
 void EtcdRegistry::notifyChange(const std::string& serviceName) {
     // 用 doDiscover 而非 discover：避免回调线程里再次 startWatchLoop 拿 mutex_ 自锁。
-    if (!changeCallback_) return;
-    auto nodes = doDiscover(serviceName);
-    changeCallback_(serviceName, nodes);
+    // 无订阅者时跳过全量查询；同一服务的多个 client 共享一份 watch，由 notify 多播分发。
+    if (!hasSubscribers(serviceName)) return;
+    notify(serviceName, doDiscover(serviceName));
 }
 
 void EtcdRegistry::stopAllWatchers() {

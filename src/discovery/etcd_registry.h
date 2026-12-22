@@ -36,7 +36,6 @@ public:
     std::vector<RegistryNode> discover(const std::string& serviceName) override;
     bool heartbeat(const std::string& serviceName,
                    const std::string& nodeId) override;
-    void setServiceChangeCallback(const ServiceChangeCallback& cb) override;
 
 private:
     std::string nodeKey(const std::string& serviceName, const std::string& nodeId) const;
@@ -60,8 +59,6 @@ private:
     std::unordered_map<std::string, std::unique_ptr<etcd::Watcher>> watches_;
     std::unique_ptr<std::thread> keepAliveThread_;
     std::atomic<bool> running_{true};
-
-    ServiceChangeCallback changeCallback_;
 };
 
 } // namespace rpc

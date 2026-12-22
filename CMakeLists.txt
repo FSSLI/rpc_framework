@@ -57,6 +57,7 @@ set(LOADBALANCE_SRCS
 )
 
 set(DISCOVERY_SRCS
+    src/discovery/service_registry.cc
     src/discovery/memory_registry.cc
 )
 
@@ -148,6 +149,9 @@ target_link_libraries(test_circuit_breaker network)
 
 add_executable(test_service_change_subscribe tests/test_service_change_subscribe.cc)
 target_link_libraries(test_service_change_subscribe network)
+
+add_executable(test_multi_client_shared_registry tests/test_multi_client_shared_registry.cc)
+target_link_libraries(test_multi_client_shared_registry network)
 
 add_executable(test_timeout_timer tests/test_timeout_timer.cc)
 target_link_libraries(test_timeout_timer network)

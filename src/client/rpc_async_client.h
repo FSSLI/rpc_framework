@@ -111,6 +111,7 @@ private:
 
     std::shared_ptr<ServiceRegistry> registry_;
     std::string serviceName_;
+    ServiceRegistry::SubscriptionId subscriptionId_ = 0;  // 本 client 的订阅句柄
 
     // 多节点负载均衡：各节点的 TcpClient 绑定到共享 IO 池中的某个 EventLoop
     struct Endpoint {
