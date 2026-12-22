@@ -2,31 +2,39 @@
 #include "pool/connection_pool.h"
 #include "network/tcp_client.h"
 #include "network/tcp_connection.h"
-#include "network/event_loop_thread.h"
 #include "network/event_loop.h"
 #include <arpa/inet.h>
+#include <algorithm>
 #include <cstring>
 #include <future>
 #include <iostream>
 
 namespace rpc {
 
+ConnectionPool::ConnectionPool(int ioThreads)
+    : ioThreads_(std::max(1, ioThreads)) {
+}
+
 ConnectionPool::~ConnectionPool() {
-    // 依赖 EndpointPool 成员析构顺序（reverse decl order）:
-    // nextIndex → clients → loops
-    // TcpClient 析构时 EventLoopThread 仍存活，~TcpClient() 可安全调用
-    // connector_->stop() → queueInLoop 到仍在运行的 EventLoop
+    // 先停所有 Connector 自动重连，再显式释放所有 TcpClient；
+    // ioPool_ 作为成员最后析构（stop + join），保证 ~TcpClient 访问
+    // EventLoop 时 IO 线程仍存活
     for (auto& pair : pools_) {
-        auto& ep = pair.second;
-        for (auto& client : ep->clients) {
-            if (client) {
-                client->stop();  // 仅停止 Connector 自动重连
-            }
+        for (auto& client : pair.second->clients) {
+            if (client) client->stop();
         }
-        // clients 和 loops 由 EndpointPool 自然析构:
-        // clients 先释放 → ~TcpClient() 安全（loops 仍存活）
-        // loops 后释放 → ~EventLoopThread() stop+join
     }
+    pools_.clear();
+}
+
+EventLoop* ConnectionPool::ensureIoLoop() {
+    if (!ioPool_) {
+        // 池内连接共享固定数量 IO 线程，不再「一连接一线程」
+        ioPool_ = std::make_unique<EventLoopThreadPool>(nullptr, "ConnPoolIO");
+        ioPool_->setThreadNum(ioThreads_);
+        ioPool_->start();
+    }
+    return ioPool_->getNextLoop();
 }
 
 std::string ConnectionPool::makeKey(const std::string& host, uint16_t port) {
@@ -53,11 +61,9 @@ bool ConnectionPool::createPool(const std::string& host, uint16_t port, int pool
 
     auto ep = std::make_unique<EndpointPool>();
     ep->clients.reserve(poolSize);
-    ep->loops.reserve(poolSize);
 
     for (int i = 0; i < poolSize; ++i) {
-        auto loopThread = std::make_unique<EventLoopThread>();
-        EventLoop* loop = loopThread->startLoop();
+        EventLoop* loop = ensureIoLoop();
 
         auto client = std::make_shared<TcpClient>(loop, serverAddr);
         client->setRetryOnDisconnect(true);
@@ -85,9 +91,7 @@ bool ConnectionPool::createPool(const std::string& host, uint16_t port, int pool
             }
             std::cerr << "ConnectionPool: connection " << i
                       << " to " << key << " timed out, aborting pool creation" << std::endl;
-            // 清理已创建的连接
             client->stop();
-            loopThread->stop();
             return false;
         }
 
@@ -95,14 +99,12 @@ bool ConnectionPool::createPool(const std::string& host, uint16_t port, int pool
             std::cerr << "ConnectionPool: connection " << i
                       << " to " << key << " failed, aborting pool creation" << std::endl;
             client->stop();
-            loopThread->stop();
             return false;
         }
 
         // 清除 pool 创建时的 promise 回调，防止后续断连时访问已释放的 shared_ptr
         client->setConnectionCallback({});
         ep->clients.push_back(std::move(client));
-        ep->loops.push_back(std::move(loopThread));
     }
 
     std::lock_guard<std::mutex> lock(mutex_);

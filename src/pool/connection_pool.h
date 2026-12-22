@@ -10,16 +10,19 @@
 #include <atomic>
 #include <netinet/in.h>
 
+#include "network/event_loop_thread_pool.h"
+
 namespace rpc {
 
 class TcpClient;
-class EventLoopThread;
+class EventLoop;
 
 class ConnectionPool {
 public:
     using TcpClientPtr = std::shared_ptr<TcpClient>;
 
-    ConnectionPool() = default;
+    // ioThreads: 共享 IO 线程池大小（锚定 CPU 核数，默认 4）
+    explicit ConnectionPool(int ioThreads = 4);
     ~ConnectionPool();
 
     ConnectionPool(const ConnectionPool&) = delete;
@@ -40,13 +43,17 @@ public:
     int poolSize(const std::string& host, uint16_t port) const;
 
 private:
-    // 析构顺序（reverse decl order）: nextIndex → clients → loops
-    // clients 先析构（~TcpClient 需访问 EventLoop），loops 后析构（~EventLoopThread）
     struct EndpointPool {
-        std::vector<std::unique_ptr<EventLoopThread>> loops;
         std::vector<TcpClientPtr> clients;
         std::atomic<size_t> nextIndex{0};
     };
+
+    EventLoop* ensureIoLoop();  // 懒启动共享 IO 池并原子轮询取一个 loop
+
+    // ioPool_ 声明在 pools_ 之前 → 析构时 pools_ 先释放所有 TcpClient，
+    // ioPool_ 最后停线程，保证 ~TcpClient 访问 EventLoop 时线程仍存活
+    std::unique_ptr<EventLoopThreadPool> ioPool_;
+    int ioThreads_ = 4;
 
     mutable std::mutex mutex_;
     std::unordered_map<std::string, std::unique_ptr<EndpointPool>> pools_;

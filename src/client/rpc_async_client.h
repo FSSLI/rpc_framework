@@ -14,7 +14,7 @@
 #include "network/tcp_client.h"
 #include "network/tcp_connection.h"
 #include "network/event_loop.h"
-#include "network/event_loop_thread.h"
+#include "network/event_loop_thread_pool.h"
 #include "codec/rpc_codec.h"
 #include "protocol/rpc_service.pb.h"
 #include "discovery/service_registry.h"
@@ -35,9 +35,10 @@ public:
     using ResponseFuture = std::future<RpcResponse>;
     using ResponsePromise = std::promise<RpcResponse>;
 
-    RpcAsyncClient(const std::string& host, uint16_t port);
+    // ioThreads: 客户端共享 IO 线程池大小（锚定 CPU 核数，默认 4）
+    RpcAsyncClient(const std::string& host, uint16_t port, int ioThreads = 4);
     RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
-                   const std::string& serviceName);
+                   const std::string& serviceName, int ioThreads = 4);
     // 连接池模式：使用预建的 TcpClient（EventLoop 生命周期由池管理）
     explicit RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient);
     ~RpcAsyncClient();
@@ -98,6 +99,12 @@ private:
     bool resolveEndpoint();
     bool connectDirect();
     bool connectViaRegistry();
+    EventLoop* ensureIoLoop();  // 懒启动共享 IO 池并原子轮询取一个 loop
+
+    // 成员声明顺序即析构顺序的逆序：ioPool_ 必须声明在所有持有 TcpClient 的成员
+    // 之前，保证 endpoints_ / tcpClient_ / pendingTimers_ 先释放，IO 线程最后停。
+    std::unique_ptr<EventLoopThreadPool> ioPool_;
+    int ioThreads_ = 4;
 
     std::string host_;
     uint16_t port_;
@@ -105,12 +112,11 @@ private:
     std::shared_ptr<ServiceRegistry> registry_;
     std::string serviceName_;
 
-    // 多节点负载均衡：每个节点独立 EventLoopThread + TcpClient
+    // 多节点负载均衡：各节点的 TcpClient 绑定到共享 IO 池中的某个 EventLoop
     struct Endpoint {
         std::string host;
         uint16_t port;
         std::shared_ptr<TcpClient> tcpClient;
-        std::unique_ptr<EventLoopThread> loopThread;
     };
     bool connectNode(const RegistryNode& node, Endpoint& out);  // 连接单个节点，供首连与重建复用
     std::vector<Endpoint> endpoints_;
@@ -120,8 +126,6 @@ private:
     std::unique_ptr<ConsistentHash> consistentHash_;  // unique_ptr（含 mutex 不可拷贝）
 
     EventLoop* loop_;  // 单节点模式使用；多节点模式置 nullptr
-    std::unique_ptr<EventLoopThread> loopThread_;
-    bool ownsLoopThread_ = true;  // 直接模式拥有线程，池/多节点模式不拥有
     bool ownsClient_ = false;      // 是否成功声明了 TcpClient 的所有权
     bool borrowedTransport_ = false;  // true = TcpClient 来自连接池，析构时只清回调、不关连接
     bool invalid_ = false;        // 共享 TcpClient 导致构造失败（调用会立即返回错误）

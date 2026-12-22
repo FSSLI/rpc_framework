@@ -20,13 +20,15 @@ namespace rpc {
 // 构造函数
 // ============================================================================
 
-RpcAsyncClient::RpcAsyncClient(const std::string& host, uint16_t port)
-    : host_(host), port_(port), loop_(nullptr), connected_(false), nextReqId_(1) {
+RpcAsyncClient::RpcAsyncClient(const std::string& host, uint16_t port, int ioThreads)
+    : ioThreads_(std::max(1, ioThreads)),
+      host_(host), port_(port), loop_(nullptr), connected_(false), nextReqId_(1) {
 }
 
 RpcAsyncClient::RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
-                                 const std::string& serviceName)
-    : registry_(registry), serviceName_(serviceName),
+                                 const std::string& serviceName, int ioThreads)
+    : ioThreads_(std::max(1, ioThreads)),
+      registry_(registry), serviceName_(serviceName),
       host_(), port_(0), loop_(nullptr), connected_(false), nextReqId_(1) {
     // P1: 订阅节点变更。回调捕获 this，析构时先反注册再置 destroyed_，防 UAF。
     if (registry_ && !serviceName_.empty()) {
@@ -40,7 +42,6 @@ RpcAsyncClient::RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
 RpcAsyncClient::RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient)
     : host_(), port_(0),
       loop_(tcpClient ? tcpClient->getLoop() : nullptr),
-      ownsLoopThread_(false),
       tcpClient_(std::move(tcpClient)),
       connected_(false),
       nextReqId_(1) {
@@ -72,9 +73,18 @@ RpcAsyncClient::~RpcAsyncClient() {
     disconnect();
     if (claimed) claimed->releaseClaim(this);
 
-    // FIX: 清理所有 pending 请求，避免死等
+    // 共享 IO 池比本对象活得久：析构时必须取消所有在途超时定时器，
+    // 否则定时器触发时会回调已销毁的 this（handleTimeout 的 destroyed_ 检查
+    // 只是兜底，这里主动撤销才是根因修复）
     std::lock_guard<std::mutex> lock(pendingMutex_);
+    for (auto& pair : pendingTimers_) {
+        if (pair.second.loop && pair.second.id) {
+            pair.second.loop->cancelTimer(pair.second.id);
+        }
+    }
+    pendingTimers_.clear();
 
+    // FIX: 清理所有 pending 请求，避免死等
     RpcResponse errorResp;
     errorResp.set_success(false);
     errorResp.set_error_msg("client destroyed");
@@ -131,10 +141,21 @@ void RpcAsyncClient::setupCallbacks() {
 // 连接
 // ============================================================================
 
+EventLoop* RpcAsyncClient::ensureIoLoop() {
+    if (!ioPool_) {
+        // 客户端没有 baseLoop（不需要 accept），传 nullptr 安全：
+        // numThreads_ > 0 时 getNextLoop() 一定从 loops_ 中取，不会解引用 baseLoop_
+        ioPool_ = std::make_unique<EventLoopThreadPool>(nullptr, "RpcClientIO");
+        ioPool_->setThreadNum(ioThreads_);
+        ioPool_->start();
+    }
+    return ioPool_->getNextLoop();  // 原子轮询，任意线程安全
+}
+
 bool RpcAsyncClient::connect() {
     if (invalid_) return false;
-    // 池模式：TcpClient 已由池预建，直接返回连接状态
-    if (!ownsLoopThread_) {
+    // 池模式：TcpClient 已由外部池预建，直接返回连接状态
+    if (borrowedTransport_) {
         return connected_.load();
     }
     if (registry_ && !serviceName_.empty()) {
@@ -146,8 +167,7 @@ bool RpcAsyncClient::connect() {
 bool RpcAsyncClient::connectNode(const RegistryNode& node, Endpoint& ep) {
     ep.host = node.host;
     ep.port = node.port;
-    ep.loopThread = std::make_unique<EventLoopThread>();
-    EventLoop* epLoop = ep.loopThread->startLoop();
+    EventLoop* epLoop = ensureIoLoop();
 
     struct sockaddr_in serverAddr;
     memset(&serverAddr, 0, sizeof(serverAddr));
@@ -155,7 +175,6 @@ bool RpcAsyncClient::connectNode(const RegistryNode& node, Endpoint& ep) {
     serverAddr.sin_port = htons(ep.port);
     if (inet_pton(AF_INET, ep.host.c_str(), &serverAddr.sin_addr) <= 0) {
         std::cerr << "RpcAsyncClient: invalid IP " << ep.host << std::endl;
-        ep.loopThread->stop();
         return false;
     }
 
@@ -192,7 +211,6 @@ bool RpcAsyncClient::connectNode(const RegistryNode& node, Endpoint& ep) {
     }
 
     ep.tcpClient->stop();
-    ep.loopThread->stop();
     std::cerr << "RpcAsyncClient: failed to connect to " << node.host << ":" << node.port << std::endl;
     return false;
 }
@@ -252,11 +270,11 @@ void RpcAsyncClient::onServiceChanged(const std::string& serviceName,
 }
 
 bool RpcAsyncClient::rebuildEndpoints(const std::vector<RegistryNode>& nodes) {
-    // 三段式，避免死锁：
+    // 三段式：
     //   ① 锁外建新连接（connectNode 内部等待 3s，持锁会阻塞 sendRequest）
     //   ② 短暂持锁交换 endpoints_
-    //   ③ 锁外销毁旧连接（stop() 会 join IO 线程，持锁时若 IO 线程回调里
-    //      再调 asyncCall 拿同一把锁 → 死锁）
+    //   ③ 锁外销毁旧连接（保留锁外销毁：避免回调重入，也防止慢 stop 长时间持锁；
+    //      共享 IO 线程池后 stop() 不再 join 线程，原先的持锁 join 死锁风险消失）
     std::vector<Endpoint> fresh;
     fresh.reserve(nodes.size());
     int connected = 0;
@@ -288,14 +306,13 @@ bool RpcAsyncClient::rebuildEndpoints(const std::vector<RegistryNode>& nodes) {
         connected_ = !endpoints_.empty();
     }
 
-    // 锁外销毁旧连接：先清回调、停 TcpClient，再停 loopThread（join 在此发生）
+    // 锁外销毁旧连接：只清回调 + 停 TcpClient，IO 线程由共享池统一管理
     for (auto& ep : stale) {
         if (ep.tcpClient) {
             ep.tcpClient->setConnectionCallback({});
             ep.tcpClient->setMessageCallback({});
             ep.tcpClient->stop();
         }
-        if (ep.loopThread) ep.loopThread->stop();
     }
     #ifndef RPC_SILENT
     std::cout << "RpcAsyncClient: rebuilt endpoints with " << endpoints_.size() << " nodes" << std::endl;
@@ -327,8 +344,7 @@ bool RpcAsyncClient::resolveEndpoint() {
 }
 
 bool RpcAsyncClient::connectDirect() {
-    loopThread_ = std::make_unique<EventLoopThread>();
-    loop_ = loopThread_->startLoop();
+    loop_ = ensureIoLoop();
 
     struct sockaddr_in serverAddr;
     memset(&serverAddr, 0, sizeof(serverAddr));
@@ -337,8 +353,6 @@ bool RpcAsyncClient::connectDirect() {
     // Issue #8 fix: 检查 inet_pton 返回值，失败时立即退出
     if (inet_pton(AF_INET, host_.c_str(), &serverAddr.sin_addr) <= 0) {
         std::cerr << "RpcAsyncClient::connectDirect: invalid IP " << host_ << std::endl;
-        loopThread_->stop();
-        loopThread_.reset();
         loop_ = nullptr;
         return false;
     }
@@ -377,23 +391,18 @@ bool RpcAsyncClient::connectDirect() {
         if (promiseSetPtr->compare_exchange_strong(expected, true)) {
             promisePtr->set_value(false);
         }
-        // Issue #3 fix: 先 join 线程确保无回调执行，再销毁 TcpClient，防止 UAF
+        // 先停 TcpClient（清 Connector 状态）再销毁，IO 线程由共享池统一管理
         tcpClient_->stop();
-        loopThread_->stop();
         tcpClient_.reset();
-        loopThread_.reset();
         loop_ = nullptr;
         std::cerr << "RpcAsyncClient: initial connection timeout" << std::endl;
         return false;
     }
 
     bool ok = connectFuture.get();
-    // Issue #5 fix + Issue #3: 先 join 线程再 reset 对象
     if (!ok || !connected_) {
         tcpClient_->stop();
-        loopThread_->stop();
         tcpClient_.reset();
-        loopThread_.reset();
         loop_ = nullptr;
         return false;
     }
@@ -405,7 +414,7 @@ bool RpcAsyncClient::connectDirect() {
 void RpcAsyncClient::disconnect() {
     disconnecting_ = true;
 
-    // 清理多节点：锁内移出 endpoints_，锁外销毁（stop 会 join IO 线程）
+    // 清理多节点：锁内移出 endpoints_，锁外销毁（stop 不 join，IO 线程归共享池）
     std::vector<Endpoint> stale;
     {
         std::lock_guard<std::mutex> lock(endpointsMutex_);
@@ -421,7 +430,6 @@ void RpcAsyncClient::disconnect() {
             ep.tcpClient->stop();
             ep.tcpClient.reset();
         }
-        if (ep.loopThread) ep.loopThread->stop();
     }
 
     // 清理单节点 — 先清除回调防止 pool 模式下 TcpConnection 回调 UAF
@@ -434,10 +442,6 @@ void RpcAsyncClient::disconnect() {
             }
         }
         tcpClient_.reset();  // 只释放引用；所有权在析构函数里 releaseClaim
-    }
-    if (ownsLoopThread_ && loopThread_) {
-        loopThread_->stop();
-        loopThread_.reset();
     }
     connected_ = false;
     loop_ = nullptr;
@@ -823,6 +827,7 @@ void RpcAsyncClient::startHeartbeat(double intervalSeconds) {
         heartbeatLoop_ = hbLoop;  // track which loop the timer is on
         auto client = tcpClient_;
         heartbeatTimerId_ = hbLoop->runEvery(intervalSeconds, [this, client]() {
+            if (destroyed_.load()) return;  // 共享 IO 池比 client 活得久，防 UAF
             auto conn = client ? client->connection() : nullptr;
             if (connected_ && conn) {
                 rpc::Heartbeat hb;
