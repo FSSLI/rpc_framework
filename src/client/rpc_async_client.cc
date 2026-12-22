@@ -20,14 +20,18 @@ namespace rpc {
 // 构造函数
 // ============================================================================
 
-RpcAsyncClient::RpcAsyncClient(const std::string& host, uint16_t port, int ioThreads)
-    : ioThreads_(std::max(1, ioThreads)),
+RpcAsyncClient::RpcAsyncClient(const std::string& host, uint16_t port, int ioThreads,
+                               EventLoopThreadPool* sharedIoPool)
+    : sharedIoPool_(sharedIoPool),
+      ioThreads_(std::max(1, ioThreads)),
       host_(host), port_(port), loop_(nullptr), connected_(false), nextReqId_(1) {
 }
 
 RpcAsyncClient::RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
-                                 const std::string& serviceName, int ioThreads)
-    : ioThreads_(std::max(1, ioThreads)),
+                                 const std::string& serviceName, int ioThreads,
+                                 EventLoopThreadPool* sharedIoPool)
+    : sharedIoPool_(sharedIoPool),
+      ioThreads_(std::max(1, ioThreads)),
       registry_(registry), serviceName_(serviceName),
       host_(), port_(0), loop_(nullptr), connected_(false), nextReqId_(1) {
     // P1: 订阅节点变更。使用按服务名的独立订阅句柄，多个 client 共享同一 registry 时互不覆盖。
@@ -40,8 +44,10 @@ RpcAsyncClient::RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
     }
 }
 
-RpcAsyncClient::RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient)
-    : host_(), port_(0),
+RpcAsyncClient::RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient,
+                               EventLoopThreadPool* sharedIoPool)
+    : sharedIoPool_(sharedIoPool),
+      host_(), port_(0),
       loop_(tcpClient ? tcpClient->getLoop() : nullptr),
       tcpClient_(std::move(tcpClient)),
       connected_(false),
@@ -146,11 +152,16 @@ void RpcAsyncClient::setupCallbacks() {
 // ============================================================================
 
 EventLoop* RpcAsyncClient::ensureIoLoop() {
+    if (sharedIoPool_) {
+        // 进程级共享 IO 池：start() 幂等且线程安全，支持多个 client 并发注入尚未启动的池。
+        // 只共享 IO 线程，不共享连接；代价是同一 loop 上的连接串行排队（队头阻塞）。
+        sharedIoPool_->start();
+        return sharedIoPool_->getNextLoop();  // 原子轮询，任意线程安全
+    }
     if (!ioPool_) {
         // 客户端没有 baseLoop（不需要 accept），传 nullptr 安全：
         // numThreads_ > 0 时 getNextLoop() 一定从 loops_ 中取，不会解引用 baseLoop_
-        ioPool_ = std::make_unique<EventLoopThreadPool>(nullptr, "RpcClientIO");
-        ioPool_->setThreadNum(ioThreads_);
+        ioPool_ = std::make_unique<EventLoopThreadPool>(ioThreads_, "RpcClientIO");
         ioPool_->start();
     }
     return ioPool_->getNextLoop();  // 原子轮询，任意线程安全

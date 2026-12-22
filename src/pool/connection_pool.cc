@@ -11,8 +11,9 @@
 
 namespace rpc {
 
-ConnectionPool::ConnectionPool(int ioThreads)
-    : ioThreads_(std::max(1, ioThreads)) {
+ConnectionPool::ConnectionPool(int ioThreads, EventLoopThreadPool* sharedIoPool)
+    : sharedIoPool_(sharedIoPool),
+      ioThreads_(std::max(1, ioThreads)) {
 }
 
 ConnectionPool::~ConnectionPool() {
@@ -28,10 +29,14 @@ ConnectionPool::~ConnectionPool() {
 }
 
 EventLoop* ConnectionPool::ensureIoLoop() {
+    if (sharedIoPool_) {
+        // 与所有 RpcAsyncClient 复用同一批 IO 线程，不额外起线程
+        sharedIoPool_->start();
+        return sharedIoPool_->getNextLoop();
+    }
     if (!ioPool_) {
         // 池内连接共享固定数量 IO 线程，不再「一连接一线程」
-        ioPool_ = std::make_unique<EventLoopThreadPool>(nullptr, "ConnPoolIO");
-        ioPool_->setThreadNum(ioThreads_);
+        ioPool_ = std::make_unique<EventLoopThreadPool>(ioThreads_, "ConnPoolIO");
         ioPool_->start();
     }
     return ioPool_->getNextLoop();

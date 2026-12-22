@@ -21,8 +21,10 @@ class ConnectionPool {
 public:
     using TcpClientPtr = std::shared_ptr<TcpClient>;
 
-    // ioThreads: 共享 IO 线程池大小（锚定 CPU 核数，默认 4）
-    explicit ConnectionPool(int ioThreads = 4);
+    // ioThreads: 池独享 IO 线程池大小（未注入共享池时生效，默认 4）
+    // sharedIoPool: 可选进程级共享 IO 池（非拥有，必须比 ConnectionPool 活得久）
+    explicit ConnectionPool(int ioThreads = 4,
+                            EventLoopThreadPool* sharedIoPool = nullptr);
     ~ConnectionPool();
 
     ConnectionPool(const ConnectionPool&) = delete;
@@ -53,6 +55,7 @@ private:
     // ioPool_ 声明在 pools_ 之前 → 析构时 pools_ 先释放所有 TcpClient，
     // ioPool_ 最后停线程，保证 ~TcpClient 访问 EventLoop 时线程仍存活
     std::unique_ptr<EventLoopThreadPool> ioPool_;
+    EventLoopThreadPool* sharedIoPool_ = nullptr;  // 非拥有：进程级共享
     int ioThreads_ = 4;
 
     mutable std::mutex mutex_;

@@ -35,12 +35,17 @@ public:
     using ResponseFuture = std::future<RpcResponse>;
     using ResponsePromise = std::promise<RpcResponse>;
 
-    // ioThreads: 客户端共享 IO 线程池大小（锚定 CPU 核数，默认 4）
-    RpcAsyncClient(const std::string& host, uint16_t port, int ioThreads = 4);
+    // ioThreads: 客户端独享 IO 线程池大小（未注入共享池时生效，默认 4）
+    // sharedIoPool: 可选进程级共享 IO 池（非拥有，必须比 client 活得久）；
+    //               注入后所有连接从该池取 loop，ioThreads 被忽略
+    RpcAsyncClient(const std::string& host, uint16_t port, int ioThreads = 4,
+                   EventLoopThreadPool* sharedIoPool = nullptr);
     RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
-                   const std::string& serviceName, int ioThreads = 4);
+                   const std::string& serviceName, int ioThreads = 4,
+                   EventLoopThreadPool* sharedIoPool = nullptr);
     // 连接池模式：使用预建的 TcpClient（EventLoop 生命周期由池管理）
-    explicit RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient);
+    explicit RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient,
+                            EventLoopThreadPool* sharedIoPool = nullptr);
     ~RpcAsyncClient();
 
     bool connect();
@@ -104,6 +109,7 @@ private:
     // 成员声明顺序即析构顺序的逆序：ioPool_ 必须声明在所有持有 TcpClient 的成员
     // 之前，保证 endpoints_ / tcpClient_ / pendingTimers_ 先释放，IO 线程最后停。
     std::unique_ptr<EventLoopThreadPool> ioPool_;
+    EventLoopThreadPool* sharedIoPool_ = nullptr;  // 非拥有：进程级共享，生命周期由调用方管理
     int ioThreads_ = 4;
 
     std::string host_;

@@ -177,6 +177,9 @@ target_link_libraries(test_event_loop_pool_concurrent network)
 add_executable(test_shared_io_pool tests/test_shared_io_pool.cc)
 target_link_libraries(test_shared_io_pool network)
 
+add_executable(test_process_shared_io_pool tests/test_process_shared_io_pool.cc)
+target_link_libraries(test_process_shared_io_pool network)
+
 add_executable(test_benchmark tests/test_benchmark.cc)
 target_link_libraries(test_benchmark network)
 
