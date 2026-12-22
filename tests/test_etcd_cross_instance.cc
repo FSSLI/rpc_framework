@@ -69,7 +69,12 @@ ServerInstance startServer(int port, int nodeId) {
         RpcServer server(&loop, addr);
         server.registerService(std::make_shared<NodeEchoService>(nodeId));
         server.start();
-        loop.runEvery(0.05, [&]() { if (quit->load()) loop.quit(); });
+        loop.runEvery(0.05, [&]() {
+            if (quit->load()) {
+                server.stop();  // 主动关闭连接，模拟真实进程退出时 OS 回收 fd
+                loop.quit();
+            }
+        });
         loop.loop();
     });
     return {std::move(t), quit};
@@ -154,9 +159,36 @@ int main() {
         return 3;
     }
 
+    // 阶段4：真实进程退出场景 —— 摘除节点的同时关闭其 TCP 服务。
+    // 注册中心模式下 connected_ 表示"是否仍有可用节点"，不能被单条 TCP 断开清零，
+    // 否则断连回调会把 watch 推来的合法变更挡在 onServiceChanged 之外。
+    providerReg->registerService({"EchoService", "node1", "127.0.0.1", 19981, 0, 0});
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    auto beforeDown = probeNodes(client, 6);
+    if (beforeDown[1] == 0) {
+        std::cerr << "  FAIL: node1 not re-registered" << std::endl;
+        client.disconnect();
+        providerReg->deregisterService("EchoService", "node1");
+        providerReg->deregisterService("EchoService", "node2");
+        stopServer(s1); stopServer(s2);
+        return 4;
+    }
+    stopServer(s1);  // 先断 TCP（模拟进程退出），此时修复前会把 connected_ 清零
+    providerReg->deregisterService("EchoService", "node1");  // 再推 etcd 变更
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    auto afterDown = probeNodes(client, 8);
+    std::cout << "  after node1 process exit: node1=" << afterDown[1]
+              << " node2=" << afterDown[2] << std::endl;
+    if (afterDown[1] != 0 || afterDown[2] != 8) {
+        std::cerr << "  FAIL: client did not handle node1 TCP disconnect + deregister" << std::endl;
+        client.disconnect();
+        providerReg->deregisterService("EchoService", "node2");
+        stopServer(s2);
+        return 5;
+    }
+
     client.disconnect();
     providerReg->deregisterService("EchoService", "node2");
-    stopServer(s1);
     stopServer(s2);
     std::cout << "  etcd cross-instance test passed" << std::endl;
     return 0;

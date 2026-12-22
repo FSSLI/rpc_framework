@@ -43,6 +43,7 @@ public:
     void setWriteCompleteCallback(const WriteCompleteCallback& cb) { writeCompleteCallback_ = cb; }
 
     void start();  //启动：开启 Acceptor 监听，启动线程池
+    void stop();   //优雅停止：关闭所有已建立连接（须在 loop_ 线程调用）
 
     // 新增：设置连接 idle 超时（秒），0 表示不检测
     void setIdleTimeout(int seconds) { idleTimeoutSeconds_ = seconds; }  //全局 idle 超时

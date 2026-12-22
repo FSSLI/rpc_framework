@@ -217,8 +217,11 @@ bool RpcAsyncClient::connectNode(const RegistryNode& node, Endpoint& ep) {
         ep.tcpClient->setMessageCallback(msgCb);
         auto conn = ep.tcpClient->connection();
         if (conn) conn->setMessageCallback(msgCb);
-        ep.tcpClient->setConnectionCallback(
-            [this](const TcpConnectionPtr& c) { connected_ = c->connected(); });
+        // 注册中心模式下 connected_ 表示"client 仍有可用节点"，由 endpoints_ 决定
+        // （connectViaRegistry / rebuildEndpoints 统一维护）。不能由单条 TCP 连接的
+        // 断开回调清零：否则一个节点进程退出会把 watch 推来的合法节点变更挡在
+        // onServiceChanged 之外，client 永远无法摘除已下线节点。
+        ep.tcpClient->setConnectionCallback({});
         #ifndef RPC_SILENT
         std::cout << "RpcAsyncClient: connected to " << node.host << ":" << node.port << std::endl;
         #endif

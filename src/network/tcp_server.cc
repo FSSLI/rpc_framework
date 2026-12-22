@@ -44,6 +44,18 @@ TcpServer::~TcpServer() {
     // 等 ioLoop 执行完 connectDestroyed，引用计数变 0，才真正析构
 }
 
+void TcpServer::stop() {
+    loop_->assertInLoopThread();
+    if (idleTimerId_ != 0) {
+        loop_->cancelTimer(idleTimerId_);
+        idleTimerId_ = 0;
+    }
+    // 主动关闭所有已建立连接：让客户端立刻收到 FIN，而不是等进程退出由 OS 回收 fd
+    for (auto& item : connections_) {
+        if (item.second) item.second->shutdown();
+    }
+}
+
 void TcpServer::setThreadNum(int numThreads) {
     // TODO: 创建 EventLoopThreadPool
     threadPool_->setThreadNum(numThreads);

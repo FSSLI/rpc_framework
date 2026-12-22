@@ -195,6 +195,9 @@ target_link_libraries(bench_pipeline network)
 
 # etcd 测试（需 WITH_ETCD=ON + Docker 运行 etcd）
 if(WITH_ETCD)
+    add_executable(rpc_discovery_client examples/rpc/rpc_discovery_client.cc)
+    target_link_libraries(rpc_discovery_client network)
+
     add_executable(test_etcd_registry tests/test_etcd_registry.cc)
     target_link_libraries(test_etcd_registry network)
     add_executable(test_etcd_cross_instance tests/test_etcd_cross_instance.cc)

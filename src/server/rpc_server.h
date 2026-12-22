@@ -23,6 +23,8 @@ public:
 
     // 启动：开启 TcpServer 监听，等待客户端连接
     void start();
+    // 优雅停止：关闭所有已建立连接（须在 loop_ 线程调用）
+    void stop() { server_.stop(); }
 
     // 新增：设置连接 idle 超时（秒），透传给 TcpServer
     void setIdleTimeout(int seconds) { server_.setIdleTimeout(seconds); }
