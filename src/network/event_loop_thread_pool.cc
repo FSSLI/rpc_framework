@@ -35,22 +35,20 @@ void EventLoopThreadPool::start(const ThreadInitCallback& cb) { //没看懂
     }
 }
 
-EventLoop* EventLoopThreadPool::getNextLoop() {  
-    baseLoop_->assertInLoopThread();  //getNextLoop 必须在 baseLoop 线程调用，assert 防止跨线程竞争 next_
+EventLoop* EventLoopThreadPool::getNextLoop() {
+    // next_ 为原子索引，loops_ 在 start() 后只读，因此任意线程（含客户端业务线程、
+    // watch 回调线程）都可安全调用，无需绑定 baseLoop 线程。
+    // relaxed 足够：仅用于均匀分配，不承载其他数据的同步语义。
     EventLoop* loop = baseLoop_;  // 默认返回 baseLoop
 
-    if (!loops_.empty()) { 
-        loop = loops_[next_];  // 有子线程才分配
-        ++next_;
-        if (static_cast<size_t>(next_) >= loops_.size()) {
-            next_ = 0;
-        }
+    if (!loops_.empty()) {
+        size_t idx = next_.fetch_add(1, std::memory_order_relaxed);
+        loop = loops_[idx % loops_.size()];
     }
     return loop;
 }
 
 EventLoop* EventLoopThreadPool::getLoopForHash(size_t hashCode) {
-    baseLoop_->assertInLoopThread();
     EventLoop* loop = baseLoop_;
 
     if (!loops_.empty()) {

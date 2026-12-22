@@ -167,6 +167,9 @@ target_link_libraries(test_trace_id network)
 add_executable(test_interceptor tests/test_interceptor.cc)
 target_link_libraries(test_interceptor network)
 
+add_executable(test_event_loop_pool_concurrent tests/test_event_loop_pool_concurrent.cc)
+target_link_libraries(test_event_loop_pool_concurrent network)
+
 add_executable(test_benchmark tests/test_benchmark.cc)
 target_link_libraries(test_benchmark network)
 
