@@ -21,17 +21,21 @@ namespace rpc {
 // ============================================================================
 
 RpcAsyncClient::RpcAsyncClient(const std::string& host, uint16_t port, int ioThreads,
-                               EventLoopThreadPool* sharedIoPool)
+                               EventLoopThreadPool* sharedIoPool,
+                               CallbackExecutor* callbackExecutor)
     : sharedIoPool_(sharedIoPool),
       ioThreads_(std::max(1, ioThreads)),
+      callbackExecutor_(callbackExecutor),
       host_(host), port_(port), loop_(nullptr), connected_(false), nextReqId_(1) {
 }
 
 RpcAsyncClient::RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
                                  const std::string& serviceName, int ioThreads,
-                                 EventLoopThreadPool* sharedIoPool)
+                                 EventLoopThreadPool* sharedIoPool,
+                                 CallbackExecutor* callbackExecutor)
     : sharedIoPool_(sharedIoPool),
       ioThreads_(std::max(1, ioThreads)),
+      callbackExecutor_(callbackExecutor),
       registry_(registry), serviceName_(serviceName),
       host_(), port_(0), loop_(nullptr), connected_(false), nextReqId_(1) {
     // P1: 订阅节点变更。使用按服务名的独立订阅句柄，多个 client 共享同一 registry 时互不覆盖。
@@ -45,8 +49,10 @@ RpcAsyncClient::RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
 }
 
 RpcAsyncClient::RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient,
-                               EventLoopThreadPool* sharedIoPool)
+                               EventLoopThreadPool* sharedIoPool,
+                               CallbackExecutor* callbackExecutor)
     : sharedIoPool_(sharedIoPool),
+      callbackExecutor_(callbackExecutor),
       host_(), port_(0),
       loop_(tcpClient ? tcpClient->getLoop() : nullptr),
       tcpClient_(std::move(tcpClient)),
@@ -86,36 +92,60 @@ RpcAsyncClient::~RpcAsyncClient() {
     // 共享 IO 池比本对象活得久：析构时必须取消所有在途超时定时器，
     // 否则定时器触发时会回调已销毁的 this（handleTimeout 的 destroyed_ 检查
     // 只是兜底，这里主动撤销才是根因修复）
-    std::lock_guard<std::mutex> lock(pendingMutex_);
-    for (auto& pair : pendingTimers_) {
-        if (pair.second.loop && pair.second.id) {
-            pair.second.loop->cancelTimer(pair.second.id);
-        }
-    }
-    pendingTimers_.clear();
-
-    // FIX: 清理所有 pending 请求，避免死等
     RpcResponse errorResp;
     errorResp.set_success(false);
     errorResp.set_error_msg("client destroyed");
 
-    for (auto& pair : pendingPromises_) {
-        try {
-            pair.second.set_value(errorResp);
-        } catch (...) {
-            // promise 可能已经被设置过，忽略异常
+    std::unordered_map<uint64_t, ResponseCallback> staleCallbacks;
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        for (auto& pair : pendingTimers_) {
+            if (pair.second.loop && pair.second.id) {
+                pair.second.loop->cancelTimer(pair.second.id);
+            }
         }
-    }
-    pendingPromises_.clear();
+        pendingTimers_.clear();
 
-    for (auto& pair : pendingCallbacks_) {
+        // FIX: 清理所有 pending 请求，避免死等
+        for (auto& pair : pendingPromises_) {
+            try {
+                pair.second.set_value(errorResp);
+            } catch (...) {
+                // promise 可能已经被设置过，忽略异常
+            }
+        }
+        pendingPromises_.clear();
+        staleCallbacks.swap(pendingCallbacks_);
+    }
+
+    // 析构时同步执行残留回调（锁外，避免回调内重入 asyncCall 自锁）
+    for (auto& pair : staleCallbacks) {
         try {
             pair.second(errorResp);
         } catch (...) {
             // 回调异常，忽略
         }
     }
-    pendingCallbacks_.clear();
+}
+
+void RpcAsyncClient::submitCallback(ResponseCallback cb, const RpcResponse& response) {
+    if (!cb) return;
+    CallbackExecutor* exec = callbackExecutor_;  // 注入指针，构造后只读
+    if (!exec) {
+        std::lock_guard<std::mutex> lock(callbackExecutorMutex_);
+        if (!ownedCallbackExecutor_) {
+            ownedCallbackExecutor_ = std::make_unique<CallbackExecutor>(2, "RpcClientBiz");
+            ownedCallbackExecutor_->start();
+        }
+        exec = ownedCallbackExecutor_.get();
+    }
+    // 按值捕获 cb 与 response，不捕获 this：client 先于业务回调销毁时也不会 UAF；
+    // 且任务在独立业务线程池执行，慢回调不会队头阻塞 IO 线程的其它连接。
+    exec->submit([cb, response]() {
+        try {
+            cb(response);
+        } catch (...) {}
+    });
 }
 
 // ============================================================================
@@ -703,7 +733,10 @@ void RpcAsyncClient::handleTimeout(uint64_t req_id) {
     if (destroyed_.load()) return;
 
     TimerHandle handle{nullptr, 0};
+    ResponseCallback timeoutCallback;
+    RpcResponse callbackErrorResp;
 
+    {
     std::lock_guard<std::mutex> lock(pendingMutex_);
 
     // 一次性定时器已触发，撤销句柄映射（若由 sendRequest 失败直接调用，则取消定时器）
@@ -740,17 +773,14 @@ void RpcAsyncClient::handleTimeout(uint64_t req_id) {
     }
 
     if (callbackIt != pendingCallbacks_.end()) {
-        RpcResponse errorResp;
-        errorResp.set_success(false);
-        errorResp.set_error_msg("request timeout");
-
-        auto cb = std::move(callbackIt->second);
+        callbackErrorResp.set_success(false);
+        callbackErrorResp.set_error_msg("request timeout");
+        timeoutCallback = std::move(callbackIt->second);
         pendingCallbacks_.erase(callbackIt);
-
-        try {
-            cb(errorResp);
-        } catch (...) {}
     }
+    }  // 释放 pendingMutex_ 后再投递业务回调，避免回调内重入 asyncCall 自锁
+
+    if (timeoutCallback) submitCallback(std::move(timeoutCallback), callbackErrorResp);
 }
 
 // ============================================================================
@@ -775,6 +805,8 @@ void RpcAsyncClient::handleResponse(const DecodedPacket& packet) {
     // 响应先到：撤销超时定时器，迟到的回调不再有机会执行
     cancelTimeoutTimer(reqId);
 
+    ResponseCallback responseCallback;
+    {
     std::lock_guard<std::mutex> lock(pendingMutex_);
 
     auto promiseIt = pendingPromises_.find(reqId);
@@ -803,13 +835,12 @@ void RpcAsyncClient::handleResponse(const DecodedPacket& packet) {
     }
 
     if (callbackIt != pendingCallbacks_.end()) {
-        auto cb = std::move(callbackIt->second);
+        responseCallback = std::move(callbackIt->second);
         pendingCallbacks_.erase(callbackIt);
-
-        try {
-            cb(packet.rpc_response);
-        } catch (...) {}
     }
+    }  // 释放 pendingMutex_ 后再投递业务回调，避免回调内重入 asyncCall 自锁
+
+    if (responseCallback) submitCallback(std::move(responseCallback), packet.rpc_response);
 }
 
 void RpcAsyncClient::onWriteComplete(const TcpConnectionPtr& conn) {

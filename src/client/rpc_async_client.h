@@ -15,6 +15,7 @@
 #include "network/tcp_connection.h"
 #include "network/event_loop.h"
 #include "network/event_loop_thread_pool.h"
+#include "network/callback_executor.h"
 #include "codec/rpc_codec.h"
 #include "protocol/rpc_service.pb.h"
 #include "discovery/service_registry.h"
@@ -38,14 +39,19 @@ public:
     // ioThreads: 客户端独享 IO 线程池大小（未注入共享池时生效，默认 4）
     // sharedIoPool: 可选进程级共享 IO 池（非拥有，必须比 client 活得久）；
     //               注入后所有连接从该池取 loop，ioThreads 被忽略
+    // callbackExecutor: 可选业务回调线程池（非拥有，必须比 client 活得久）；
+    //                   未注入时懒启 client 自有 2 线程业务池，用户回调不在 IO 线程执行
     RpcAsyncClient(const std::string& host, uint16_t port, int ioThreads = 4,
-                   EventLoopThreadPool* sharedIoPool = nullptr);
+                   EventLoopThreadPool* sharedIoPool = nullptr,
+                   CallbackExecutor* callbackExecutor = nullptr);
     RpcAsyncClient(std::shared_ptr<ServiceRegistry> registry,
                    const std::string& serviceName, int ioThreads = 4,
-                   EventLoopThreadPool* sharedIoPool = nullptr);
+                   EventLoopThreadPool* sharedIoPool = nullptr,
+                   CallbackExecutor* callbackExecutor = nullptr);
     // 连接池模式：使用预建的 TcpClient（EventLoop 生命周期由池管理）
     explicit RpcAsyncClient(std::shared_ptr<TcpClient> tcpClient,
-                            EventLoopThreadPool* sharedIoPool = nullptr);
+                            EventLoopThreadPool* sharedIoPool = nullptr,
+                            CallbackExecutor* callbackExecutor = nullptr);
     ~RpcAsyncClient();
 
     bool connect();
@@ -89,6 +95,7 @@ private:
                        RpcRequest& req, uint64_t reqId, int timeout);
     void handleResponse(const DecodedPacket& packet);
     void handleTimeout(uint64_t req_id);  // FIX: 超时处理
+    void submitCallback(ResponseCallback cb, const RpcResponse& response);  // 卸载到业务线程池
 
     // P1: 服务发现节点变更订阅
     void onServiceChanged(const std::string& serviceName,
@@ -111,6 +118,11 @@ private:
     std::unique_ptr<EventLoopThreadPool> ioPool_;
     EventLoopThreadPool* sharedIoPool_ = nullptr;  // 非拥有：进程级共享，生命周期由调用方管理
     int ioThreads_ = 4;
+
+    // 业务回调线程池：注入的指针非拥有；未注入时懒启自有 2 线程业务池
+    std::mutex callbackExecutorMutex_;
+    std::unique_ptr<CallbackExecutor> ownedCallbackExecutor_;
+    CallbackExecutor* callbackExecutor_ = nullptr;
 
     std::string host_;
     uint16_t port_;

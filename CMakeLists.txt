@@ -28,6 +28,7 @@ set(NETWORK_SRCS
     src/network/tcp_server.cc
     src/network/event_loop_thread.cc
     src/network/event_loop_thread_pool.cc
+    src/network/callback_executor.cc
     src/network/connector.cc
     src/network/tcp_client.cc
 )
@@ -179,6 +180,9 @@ target_link_libraries(test_shared_io_pool network)
 
 add_executable(test_process_shared_io_pool tests/test_process_shared_io_pool.cc)
 target_link_libraries(test_process_shared_io_pool network)
+
+add_executable(test_callback_executor_offload tests/test_callback_executor_offload.cc)
+target_link_libraries(test_callback_executor_offload network)
 
 add_executable(test_benchmark tests/test_benchmark.cc)
 target_link_libraries(test_benchmark network)
